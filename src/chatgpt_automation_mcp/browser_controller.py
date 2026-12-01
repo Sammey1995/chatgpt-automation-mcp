@@ -177,13 +177,16 @@ class ChatGPTBrowserController:
                     "https://chatgpt.com", wait_until=wait_until, timeout=timeout
                 )
                 # Wait for theme to be applied - check for dark mode class on html element
-                await self.page.wait_for_function(
-                    """() => {
-                        const html = document.querySelector('html');
-                        return html && (html.classList.contains('dark') || html.classList.contains('light'));
-                    }""",
-                    timeout=5000
-                )
+                # Selector-based wait (Playwright utility world): the previous
+                # eval-based wait_for_function is blocked by ChatGPT's CSP
+                # ("unsafe-eval") in some sessions, and this cosmetic check must
+                # never abort launch. (AI panel fix, Dec 1 2026)
+                try:
+                    await self.page.wait_for_selector(
+                        "html.dark, html.light", state="attached", timeout=5000
+                    )
+                except Exception:
+                    pass
             else:
                 logger.info(f"Already on ChatGPT: {current_url}")
             
@@ -465,7 +468,7 @@ class ChatGPTBrowserController:
 
             # Check if we can see the main chat interface
             chat_indicators = [
-                "#prompt-textarea",
+                "#prompt-textarea, div.ProseMirror[contenteditable=true]",
                 '[data-testid="conversation-turn"]',
                 'button:has-text("New chat")',
             ]
@@ -587,7 +590,7 @@ class ChatGPTBrowserController:
             
             # Try to start a chat
             try:
-                textarea = self.page.locator("#prompt-textarea").first
+                textarea = self.page.locator("#prompt-textarea, div.ProseMirror[contenteditable=true]").first
                 if await textarea.count() > 0:
                     await textarea.click()
                     await textarea.fill("Hello")
@@ -606,15 +609,18 @@ class ChatGPTBrowserController:
 
         # Wait for input to be ready (if we clicked new chat button)
         try:
-            await self.page.wait_for_selector("#prompt-textarea", state="visible", timeout=5000)
+            await self.page.wait_for_selector("#prompt-textarea, div.ProseMirror[contenteditable=true]", state="visible", timeout=5000)
         except:
             pass
         
         # Wait for any animations to complete
-        await self.page.wait_for_function(
-            """() => !document.querySelector('body').classList.contains('loading')""",
-            timeout=5000
-        )
+        # Selector-based wait (utility world) - wait_for_function is blocked by
+        # ChatGPT's CSP in some sessions; this wait is cosmetic and non-fatal.
+        # (AI panel fix, Dec 1 2026)
+        try:
+            await self.page.locator("body:not(.loading)").wait_for(timeout=5000)
+        except Exception:
+            pass
         
         return "New chat started"
 
@@ -643,29 +649,44 @@ class ChatGPTBrowserController:
                 logger.debug("Added deep thinking trigger to message")
             
             # Find and fill the textarea
-            textarea = self.page.locator("#prompt-textarea")
+            textarea = self.page.locator("#prompt-textarea, div.ProseMirror[contenteditable=true]")
             await textarea.wait_for(state="visible")
             await textarea.fill(modified_message)
 
-            # Find and click send button
+            # Find and click send button. The list also covers the mobile-layout
+            # send control (aria-label "Send" - no id/data-testid on Android UA),
+            # scoped to the composer form first, then unscoped; every send action
+            # is verified before success is reported. (AI panel fix, Dec 1 2026)
             send_selectors = [
                 'button[data-testid="send-button"]',
                 'button[aria-label="Send prompt"]',
                 "button:has(svg):near(#prompt-textarea)",
+                'form:has(#prompt-textarea, div.ProseMirror[contenteditable=true]) button[aria-label="Send"]',
+                'button[aria-label="Send"]',
             ]
+
+            user_turns_before = await self._count_user_turns()
 
             for selector in send_selectors:
                 try:
-                    button = self.page.locator(selector)
-                    if await button.count() > 0 and await button.is_enabled():
-                        await button.click()
-                        return "Message sent"
+                    button = self.page.locator(selector).first
+                    if await button.count() > 0 and await button.is_visible() and await button.is_enabled():
+                        if await self._click_and_verify(button, user_turns_before, textarea):
+                            return "Message sent"
                 except Exception:
                     continue
 
-            # Fallback: press Enter
+            # Fallback: press Enter - reported as sent only if the submission
+            # verifies; Enter does not submit in the mobile composer, and an
+            # unverified Enter must never be reported as a successful send.
             await textarea.press("Enter")
-            return "Message sent (via Enter)"
+            if await self._verify_submission(user_turns_before, textarea):
+                return "Message sent (via Enter)"
+
+            raise RuntimeError(
+                "Message submission could not be verified (no new user turn, "
+                "composer not cleared) - the message was NOT sent"
+            )
 
         except Exception as e:
             # Try error recovery if available
@@ -675,32 +696,105 @@ class ChatGPTBrowserController:
                     # Retry the operation once after recovery
                     try:
                         # Retry the same logic
-                        textarea = self.page.locator("#prompt-textarea")
+                        textarea = self.page.locator("#prompt-textarea, div.ProseMirror[contenteditable=true]")
                         await textarea.wait_for(state="visible")
                         await textarea.fill(message)
 
-                        # Try to find and click the send button
+                        # Try to find and click the send button (same coverage
+                        # and verification as the primary path - AI panel fix)
                         send_selectors = [
                             'button[data-testid="send-button"]',
                             'button[aria-label="Send message"]',
                             'button:has(svg[data-testid="send-button"])',
+                            'form:has(#prompt-textarea, div.ProseMirror[contenteditable=true]) button[aria-label="Send"]',
+                            'button[aria-label="Send"]',
                         ]
 
-                        for selector in send_selectors:
-                            send_button = self.page.locator(selector)
-                            if await send_button.count() > 0 and await send_button.is_enabled():
-                                await send_button.click()
-                                return "Message sent"
+                        user_turns_before = await self._count_user_turns()
 
-                        # Fallback: press Enter
+                        for selector in send_selectors:
+                            send_button = self.page.locator(selector).first
+                            if await send_button.count() > 0 and await send_button.is_visible() and await send_button.is_enabled():
+                                if await self._click_and_verify(send_button, user_turns_before, textarea):
+                                    return "Message sent"
+
+                        # Fallback: press Enter (verified - see primary path)
                         await textarea.press("Enter")
-                        return "Message sent (via Enter)"
+                        if await self._verify_submission(user_turns_before, textarea):
+                            return "Message sent (via Enter)"
+
+                        raise RuntimeError(
+                            "Message submission could not be verified after "
+                            "recovery - the message was NOT sent"
+                        )
                     except Exception as retry_error:
                         logger.error(f"Failed to send message after recovery: {retry_error}")
                         raise retry_error
 
             logger.error(f"Failed to send message: {e}")
             raise
+
+    async def _count_user_turns(self) -> int:
+        """Count user message turns currently in the conversation (selector-based)."""
+        try:
+            return await self.page.locator('[data-message-author-role="user"]').count()
+        except Exception:
+            return 0
+
+    async def _verify_submission(self, user_turns_before: int, textarea, timeout_ms: int = 5000) -> bool:
+        """Verify that a send actually submitted (AI panel fix, Dec 1 2026).
+
+        Primary signal: a new user-message element appeared in the conversation.
+        Secondary signal: the composer content cleared. Polls briefly to let the
+        UI update. Selector/locator based only - no page eval (CSP-safe).
+        Returns False when neither signal appears in time, so callers must not
+        report an unverified send as successful.
+        """
+        deadline = asyncio.get_event_loop().time() + timeout_ms / 1000
+        while True:
+            try:
+                if await self._count_user_turns() > user_turns_before:
+                    return True
+                composer_text = None
+                try:
+                    composer_text = await textarea.first.input_value(timeout=250)
+                except Exception:
+                    try:
+                        composer_text = await textarea.first.text_content()
+                    except Exception:
+                        composer_text = None
+                if composer_text is not None and composer_text.strip() == "":
+                    return True
+            except Exception:
+                pass
+            if asyncio.get_event_loop().time() >= deadline:
+                return False
+            await asyncio.sleep(0.25)
+
+    async def _click_and_verify(self, button, user_turns_before: int, textarea) -> bool:
+        """Click a send button and verify the submission; if the click does not
+        verify, retry by dispatching the pointer-event sequence directly on the
+        element (AI panel refinement, Dec 1 2026).
+
+        A real mouse click does not submit in the mobile layout (the S10's
+        native-Chrome composer ignores locator/mouse clicks), while the
+        synthetic pointer sequence (pointerdown/mousedown/pointerup/mouseup/
+        click) does. Desktop clicks verify immediately, so the dispatch step
+        never engages there. Returns True only when submission verifies.
+        """
+        try:
+            await button.click()
+        except Exception:
+            pass
+        else:
+            if await self._verify_submission(user_turns_before, textarea, timeout_ms=3000):
+                return True
+        try:
+            for event in ("pointerdown", "mousedown", "pointerup", "mouseup", "click"):
+                await button.dispatch_event(event)
+        except Exception:
+            return False
+        return await self._verify_submission(user_turns_before, textarea)
 
     async def wait_for_response(self, timeout: int = 30) -> bool:
         """Wait for ChatGPT to finish responding with error recovery"""
@@ -1181,7 +1275,7 @@ class ChatGPTBrowserController:
 
         try:
             # Check for main input area
-            textarea = await self.page.locator("#prompt-textarea").count()
+            textarea = await self.page.locator("#prompt-textarea, div.ProseMirror[contenteditable=true]").count()
             return textarea > 0
         except Exception:
             return False
