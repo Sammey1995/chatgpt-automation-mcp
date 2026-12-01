@@ -1002,11 +1002,93 @@ class ChatGPTBrowserController:
                 if text:  # Only add non-empty messages
                     conversation.append({"role": role, "content": text})
 
+            if not conversation:
+                # Mobile-layout fallback: the mobile ChatGPT layout renders
+                # no article / data-message-author-role markup, so the
+                # desktop extraction above finds nothing there.
+                mobile = await self._get_conversation_mobile()
+                if mobile:
+                    return mobile
+
             return conversation
 
         except Exception as e:
             logger.error(f"Failed to get conversation: {e}")
             return []
+
+    async def _get_conversation_mobile(self) -> list[dict[str, str]]:
+        """Mobile-layout conversation extraction (panel-agreed, Dec 1, 2026).
+
+        Anchors on the sr-only H4 heading each turn carries, whose first
+        span reads "You said:" / "ChatGPT said:". The turn block is the
+        highest ancestor of the heading that contains exactly one such
+        heading (a shared container can hold both turns of an exchange).
+        Content is taken from the turn's own message body element when
+        present. Only called when the desktop extraction returned [].
+        """
+        if not self.page:
+            return []
+
+        try:
+            raw = await self.page.evaluate("""() => {
+                const markerOf = (h) => {
+                    const span = h.querySelector('span');
+                    const t = (span ? span.textContent : '').trim();
+                    if (t === 'You said:') return 'user';
+                    if (t === 'ChatGPT said:' || /^GPT-[^ ]* said:$/.test(t)) return 'assistant';
+                    return null;
+                };
+                const markers = Array.from(document.querySelectorAll('main h4.sr-only'))
+                    .filter(h => markerOf(h));
+                if (!markers.length) return [];
+                const countMarkers = (el) => markers.reduce((n, m) => n + (el.contains(m) ? 1 : 0), 0);
+                const out = [];
+                for (const h of markers) {
+                    let root = h;
+                    while (root.parentElement && countMarkers(root.parentElement) === 1) {
+                        root = root.parentElement;
+                    }
+                    const bodySel = markerOf(h) === 'user'
+                        ? 'div[dir="auto"].whitespace-pre-wrap'
+                        : 'div[dir="auto"]';
+                    const body = root.querySelector(bodySel);
+                    // Skip stale/hidden turn blocks that are not rendered.
+                    // The turn root itself can be a display:contents wrapper
+                    // with no layout boxes of its own (seen on the S10), so
+                    // visibility is checked on the body element, not the root.
+                    const anchor = body || h;
+                    if (anchor.checkVisibility && !anchor.checkVisibility({ checkVisibilityCSS: true })) continue;
+                    let content = '';
+                    if (body) {
+                        content = (body.innerText || '').trim();
+                    } else {
+                        content = (root.innerText || '').trim()
+                            .replace(/^(You said:|ChatGPT said:|GPT-[^ ]* said:)\\s*/, '');
+                    }
+                    out.push({ role: markerOf(h), content });
+                }
+                return out;
+            }""")
+        except Exception as e:
+            logger.error(f"Mobile conversation fallback failed: {e}")
+            return []
+
+        conversation = []
+        for item in raw or []:
+            text = (item.get("content") or "").strip()
+            # Same suffix cleanup as the desktop path, plus mobile artifacts
+            suffixes_to_remove = [
+                "Do you like this personality?",
+                "Was this response helpful?",
+                "Is this what you were looking for?",
+                "Latest response",
+            ]
+            for suffix in suffixes_to_remove:
+                if text.endswith(suffix):
+                    text = text[: -len(suffix)].strip()
+            if text:
+                conversation.append({"role": item.get("role", "assistant"), "content": text})
+        return conversation
 
     async def get_current_model(self) -> str | None:
         """Get the currently selected model with error recovery"""
