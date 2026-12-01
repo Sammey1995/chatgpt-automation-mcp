@@ -348,6 +348,15 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
             return [TextContent(type="text", text=f"Model {model}: {status}")]
 
         elif name == "chatgpt_status":
+            # Lazily launch first, like the other tools: a status call on a
+            # fresh or previously failed session must not report "not ready"
+            # merely because no launch has happened yet. is_ready() itself
+            # stays a pure check. (AI panel fix, Dec 1 2026)
+            if not ctrl.page:
+                try:
+                    await ctrl.launch()
+                except Exception:
+                    pass
             is_ready = await ctrl.is_ready()
             status = "ready" if is_ready else "not ready"
 
