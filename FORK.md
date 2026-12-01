@@ -7,6 +7,7 @@ The upstream repository was archived by its owner on Apr 27, 2026 and is read-on
 - The composer selector now matches ChatGPT's current ProseMirror composer.
 - Readiness checks no longer rely on eval that ChatGPT's CSP blocks.
 - Sending works on mobile-layout Chrome (the `aria-label="Send"` button).
+- Reading a conversation works on mobile-layout Chrome too — get_conversation falls back to the "You said:" / "ChatGPT said:" headings the mobile layout renders, since it has no message markup.
 
 See **[FIXES.md](FIXES.md)** for each bug's symptoms, root cause, the exact change, and how it was verified on six real installs.
 
