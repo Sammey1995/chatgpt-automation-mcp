@@ -32,7 +32,15 @@ This fork of `cbusillo/chatgpt-automation-mcp` (upstream archived Apr 27, 2026, 
 
 **Verified:** DOM inspection on the device proved the root cause (typed text unsubmitted, zero message elements). With the fix, the S10 passes a full verification: `send_and_get_response` returns "banana" and `get_last_response` reads "banana" — the message actually submits. Before the fix, the new verification correctly rejected the unsubmitted send with an explicit error. The v2 send ladder was also regression-tested on the S24 and S9+.
 
-**Known remaining gap:** `chatgpt_get_conversation` returns `[]` on the mobile layout, which renders no `data-message-author-role` markup; reading the last response still works there via the controller's existing fallbacks.
+## 4. chatgpt_get_conversation returns [] on the mobile layout
+
+**Symptoms:** On the mobile layout, `chatgpt_get_conversation` returned an empty list even in a conversation with visible turns, while `chatgpt_get_last_response` worked.
+
+**Root cause:** The mobile layout renders no `article` elements and no `data-message-author-role` / `data-message-id` / `data-turn` markup at all (all counts 0 in a live probe), so both of the desktop extraction selectors find nothing. The only per-turn role signal in the mobile DOM is accessibility text: each turn carries an `h4.sr-only` heading whose first span reads exactly "You said:" or "ChatGPT said:".
+
+**Fix:** `get_conversation` now falls back to a mobile extraction — only when the desktop extraction returns an empty list, so desktop behavior cannot change. The fallback (in `_get_conversation_mobile`) anchors on those sr-only headings: role comes from the first span's exact text; the turn block is the highest ancestor of the heading that contains exactly one marker heading (a shared container can hold both turns of an exchange); content is taken from the turn's own body element (user: `div[dir="auto"].whitespace-pre-wrap`; assistant: the markdown `div[dir="auto"]`), with the turn block's innerText as fallback. A visibility guard skips hidden/stale blocks — checked on the body element via `checkVisibility`, because the turn root itself can be a `display:contents` wrapper with no layout boxes. The design was agreed by an AI panel (ChatGPT, Gemini, Perplexity, Muse) against live DOM evidence from the device.
+
+**Verified:** On the Galaxy S10 (native Chrome 158, mobile layout): a fresh banana exchange returns exactly `[{user, "Reply with exactly one word: banana"}, {assistant, "banana"}]`, and after a second exchange all four turns return in order with correct roles. Desktop regression: the Mint VM and the S24 return structured conversations exactly as before (the fallback never fires there). Known limitation: in very long threads the mobile UI may only render recent turns in the DOM; the fallback returns what is rendered, like the desktop path.
 
 ## Environment
 
